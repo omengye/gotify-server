@@ -1,12 +1,15 @@
 package database
 
 import (
+	"crypto/tls"
 	"errors"
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
+	originMysql "github.com/go-sql-driver/mysql"
 	"github.com/gotify/server/v2/auth/password"
 	"github.com/gotify/server/v2/mode"
 	"github.com/gotify/server/v2/model"
@@ -50,6 +53,17 @@ func New(dialect, connection, defaultUser, defaultPass string, strength int, cre
 		db, err = gorm.Open(postgres.Open(connection), gormConfig)
 	case "sqlite3":
 		db, err = gorm.Open(sqlite.Open(connection), gormConfig)
+	case "tidbcloud":
+		if cfg, err := originMysql.ParseDSN(connection); err != nil {
+			return nil, err
+		} else if err := originMysql.RegisterTLSConfig("tidb", &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			ServerName: strings.Split(cfg.Addr, ":")[0],
+		}); err != nil {
+			return nil, err
+		}
+		connection += "&tls=tidb"
+		db, err = gorm.Open(mysql.Open(connection), gormConfig)
 	}
 
 	if err != nil {
@@ -73,7 +87,7 @@ func New(dialect, connection, defaultUser, defaultPass string, strength int, cre
 		sqldb.SetMaxOpenConns(1)
 	}
 
-	if dialect == "mysql" {
+	if dialect == "mysql" || dialect == "tidbcloud" {
 		// Mysql has a setting called wait_timeout, which defines the duration
 		// after which a connection may not be used anymore.
 		// The default for this setting on mariadb is 10 minutes.
