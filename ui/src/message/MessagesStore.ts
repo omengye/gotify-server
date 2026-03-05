@@ -1,10 +1,11 @@
 import {BaseStore} from '../common/BaseStore';
-import {action, IObservableArray, observable, reaction, makeObservable} from 'mobx';
+import {action, IObservableArray, observable, reaction, runInAction} from 'mobx';
 import axios, {AxiosResponse} from 'axios';
 import * as config from '../config';
 import {createTransformer} from 'mobx-utils';
 import {SnackReporter} from '../snack/SnackManager';
 import {IApplication, IMessage, IPagedMessages} from '../types';
+import {closeSnackbar, SnackbarKey} from 'notistack';
 
 const AllMessages = -1;
 
@@ -15,8 +16,14 @@ interface MessagesState {
     loaded: boolean;
 }
 
+interface PendingDelete {
+    key: SnackbarKey;
+    message: IMessage;
+}
+
 export class MessagesStore {
-    private state: Record<string, MessagesState> = {};
+    @observable private accessor state: Record<string, MessagesState> = {};
+    @observable private accessor pendingDeletes: Map<number, PendingDelete> = observable.map();
 
     private loading = false;
 
@@ -24,16 +31,6 @@ export class MessagesStore {
         private readonly appStore: BaseStore<IApplication>,
         private readonly snack: SnackReporter
     ) {
-        makeObservable<MessagesStore, 'state'>(this, {
-            state: observable,
-            loadMore: action,
-            publishSingleMessage: action,
-            removeByApp: action,
-            removeSingle: action,
-            clearAll: action,
-            refreshByApp: action,
-        });
-
         reaction(() => appStore.getItems(), this.createEmptyStatesForApps);
     }
 
@@ -48,6 +45,7 @@ export class MessagesStore {
 
     public canLoadMore = (appId: number) => this.stateOf(appId, /*create*/ false).hasMore;
 
+    @action
     public loadMore = async (appId: number) => {
         const state = this.stateOf(appId);
         if (!state.hasMore || this.loading) {
@@ -59,10 +57,12 @@ export class MessagesStore {
             const pagedResult = await this.fetchMessages(appId, state.nextSince).then(
                 (resp) => resp.data
             );
-            state.messages.replace([...state.messages, ...pagedResult.messages]);
-            state.nextSince = pagedResult.paging.since ?? 0;
-            state.hasMore = 'next' in pagedResult.paging;
-            state.loaded = true;
+            runInAction(() => {
+                state.messages.replace([...state.messages, ...pagedResult.messages]);
+                state.nextSince = pagedResult.paging.since ?? 0;
+                state.hasMore = 'next' in pagedResult.paging;
+                state.loaded = true;
+            });
         } finally {
             this.loading = false;
         }
@@ -70,6 +70,7 @@ export class MessagesStore {
         return Promise.resolve();
     };
 
+    @action
     public publishSingleMessage = (message: IMessage) => {
         if (this.exists(AllMessages)) {
             this.stateOf(AllMessages).messages.unshift(message);
@@ -79,6 +80,7 @@ export class MessagesStore {
         }
     };
 
+    @action
     public removeByApp = async (appId: number) => {
         if (appId === AllMessages) {
             await axios.delete(config.get('url') + 'message');
@@ -93,22 +95,71 @@ export class MessagesStore {
         await this.loadMore(appId);
     };
 
+    @action
+    public addPendingDelete = (pending: PendingDelete) =>
+        this.pendingDeletes.set(pending.message.id, pending);
+
+    @action
+    public cancelPendingDelete = (message: IMessage): boolean => {
+        const pending = this.pendingDeletes.get(message.id);
+        if (pending) {
+            this.pendingDeletes.delete(message.id);
+            closeSnackbar(pending.key);
+        }
+        return !!pending;
+    };
+
+    @action
+    public executePendingDeletes = () =>
+        Array.from(this.pendingDeletes.values()).forEach(({message}) => this.removeSingle(message));
+
+    public visible = (message: number): boolean => !this.pendingDeletes.has(message);
+
+    @action
     public removeSingle = async (message: IMessage) => {
-        await axios.delete(config.get('url') + 'message/' + message.id);
+        if (!this.pendingDeletes.has(message.id)) {
+            return;
+        }
+
+        await axios.delete(config.get('url') + 'message/' + message.id, {
+            adapter: 'fetch',
+            fetchOptions: {keepalive: true},
+        });
         if (this.exists(AllMessages)) {
             this.removeFromList(this.state[AllMessages].messages, message);
         }
         if (this.exists(message.appid)) {
             this.removeFromList(this.state[message.appid].messages, message);
         }
-        this.snack('Message deleted');
+        this.cancelPendingDelete(message);
     };
 
+    public sendMessage = async (
+        appId: number,
+        message: string,
+        title: string,
+        priority: number
+    ): Promise<void> => {
+        const app = this.appStore.getByID(appId);
+        const payload: Pick<IMessage, 'title' | 'message' | 'priority'> = {
+            message,
+            priority,
+            title,
+        };
+
+        await axios.post(`${config.get('url')}message`, payload, {
+            headers: {'X-Gotify-Key': app.token},
+        });
+        this.snack(`Message sent to ${app.name}`);
+    };
+
+    @action
     public clearAll = () => {
         this.state = {};
         this.createEmptyStatesForApps(this.appStore.getItems());
     };
 
+    @action
     public refreshByApp = async (appId: number) => {
         this.clearAll();
         this.loadMore(appId);
@@ -116,6 +167,7 @@ export class MessagesStore {
 
     public exists = (id: number) => this.stateOf(id).loaded;
 
+    @action
     private removeFromList(messages: IMessage[], messageToDelete: IMessage): false | number {
         if (messages) {
             const index = messages.findIndex((message) => message.id === messageToDelete.id);
@@ -127,6 +179,7 @@ export class MessagesStore {
         return false;
     }
 
+    @action
     private clear = (appId: number) => (this.state[appId] = this.emptyState());
 
     private fetchMessages = (
@@ -147,12 +200,9 @@ export class MessagesStore {
             .getItems()
             .reduce((all, app) => ({...all, [app.id]: app.image}), {});
 
-        return this.stateOf(appId, false).messages.map(
-            (message: IMessage): IMessage => ({
-                ...message,
-                image: appToImage[message.appid],
-            })
-        );
+        return this.stateOf(appId, false)
+            .messages.filter((message) => !this.pendingDeletes.has(message.id))
+            .map((message: IMessage): IMessage => ({...message, image: appToImage[message.appid]}));
     };
 
     public get = createTransformer(this.getUnCached);

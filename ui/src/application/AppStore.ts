@@ -1,21 +1,17 @@
-import {BaseStore} from '../common/BaseStore';
 import axios from 'axios';
+import {generateKeyBetween} from 'fractional-indexing';
+import {action, runInAction} from 'mobx';
+import {BaseStore} from '../common/BaseStore';
 import * as config from '../config';
-import {action, makeObservable} from 'mobx';
 import {SnackReporter} from '../snack/SnackManager';
 import {IApplication} from '../types';
+import {arrayMove} from '@dnd-kit/sortable';
 
 export class AppStore extends BaseStore<IApplication> {
     public onDelete: () => void = () => {};
 
     public constructor(private readonly snack: SnackReporter) {
         super();
-
-        makeObservable(this, {
-            uploadImage: action,
-            update: action,
-            create: action,
-        });
     }
 
     protected requestItems = (): Promise<IApplication[]> =>
@@ -29,6 +25,7 @@ export class AppStore extends BaseStore<IApplication> {
             return this.snack('Application deleted');
         });
 
+    @action
     public uploadImage = async (id: number, file: Blob): Promise<void> => {
         const formData = new FormData();
         formData.append('file', file);
@@ -50,21 +47,43 @@ export class AppStore extends BaseStore<IApplication> {
         }
     }
 
-    public update = async (
-        id: number,
-        name: string,
-        description: string,
-        defaultPriority: number
-    ): Promise<void> => {
-        await axios.put(`${config.get('url')}application/${id}`, {
-            name,
-            description,
-            defaultPriority,
-        });
+    @action
+    public reorder = async (fromId: number, toId: number): Promise<void> => {
+        const fromIndex = this.items.findIndex((app) => app.id === fromId);
+        const toIndex = this.items.findIndex((app) => app.id === toId);
+        if (fromIndex === -1 || toIndex === -1) {
+            throw Error('unknown apps');
+        }
+
+        const toUpdate = this.items[fromIndex];
+
+        const normalizedIndex =
+            toUpdate.sortKey > this.items[toIndex].sortKey ? toIndex - 1 : toIndex;
+
+        const newSortKey = generateKeyBetween(
+            this.items[normalizedIndex]?.sortKey,
+            this.items[normalizedIndex + 1]?.sortKey
+        );
+
+        runInAction(() => (this.items = arrayMove(this.items, fromIndex, toIndex)));
+
+        await this.update({...toUpdate, sortKey: newSortKey});
+    };
+
+    @action
+    public update = async ({
+        id,
+        ...app
+    }: Pick<
+        IApplication,
+        'id' | 'name' | 'description' | 'defaultPriority' | 'sortKey'
+    >): Promise<void> => {
+        await axios.put(`${config.get('url')}application/${id}`, app);
         await this.refresh();
         this.snack('Application updated');
     };
 
+    @action
     public create = async (
         name: string,
         description: string,

@@ -11,12 +11,17 @@ import ConfirmDialog from '../common/ConfirmDialog';
 import LoadingSpinner from '../common/LoadingSpinner';
 import {useStores} from '../stores';
 import {Virtuoso} from 'react-virtuoso';
+import {PushMessageDialog} from './PushMessageDialog';
+import {enqueueSnackbar} from 'notistack';
+
+const UndoAutoHideMs = 5000;
 
 const Messages = observer(() => {
     const {id} = useParams<{id: string}>();
     const appId = id == null ? -1 : parseInt(id as string, 10);
 
     const [deleteAll, setDeleteAll] = React.useState(false);
+    const [pushMessageOpen, setPushMessageOpen] = React.useState(false);
     const [isLoadingMore, setLoadingMore] = React.useState(false);
     const {messagesStore, appStore} = useStores();
     const messages = messagesStore.get(appId);
@@ -24,8 +29,27 @@ const Messages = observer(() => {
     const name = appStore.getName(appId);
     const hasMessages = messages.length !== 0;
     const expandedState = React.useRef<Record<number, boolean>>({});
+    const app = appId === -1 ? undefined : appStore.getByIDOrUndefined(appId);
 
-    const deleteMessage = (message: IMessage) => () => messagesStore.removeSingle(message);
+    const deleteMessage = (message: IMessage) => {
+        const key = enqueueSnackbar({
+            message: 'Message deleted',
+            variant: 'info',
+            action: () => (
+                <Button
+                    color="inherit"
+                    size="small"
+                    onClick={() => messagesStore.cancelPendingDelete(message)}>
+                    Undo
+                </Button>
+            ),
+            disableWindowBlurListener: true,
+            transitionDuration: {enter: 0, exit: 0},
+            autoHideDuration: UndoAutoHideMs,
+            onExited: () => messagesStore.removeSingle(message),
+        });
+        messagesStore.addPendingDelete({message, key});
+    };
 
     React.useEffect(() => {
         if (!messagesStore.loaded(appId)) {
@@ -36,7 +60,7 @@ const Messages = observer(() => {
     const renderMessage = (_index: number, message: IMessage) => (
         <Message
             key={message.id}
-            fDelete={deleteMessage(message)}
+            fDelete={() => deleteMessage(message)}
             onExpand={(expanded) => (expandedState.current[message.id] = expanded)}
             title={message.title}
             date={message.date}
@@ -93,6 +117,16 @@ const Messages = observer(() => {
             title={name}
             rightControl={
                 <div>
+                    {app && (
+                        <Button
+                            id="push-message"
+                            variant="contained"
+                            color="primary"
+                            onClick={() => setPushMessageOpen(true)}
+                            style={{marginRight: 5}}>
+                            Push Message
+                        </Button>
+                    )}
                     <Button
                         id="refresh-all"
                         variant="contained"
@@ -121,6 +155,16 @@ const Messages = observer(() => {
                     text={'Delete all messages?'}
                     fClose={() => setDeleteAll(false)}
                     fOnSubmit={() => messagesStore.removeByApp(appId)}
+                />
+            )}
+            {pushMessageOpen && app && (
+                <PushMessageDialog
+                    appName={app.name}
+                    defaultPriority={app.defaultPriority}
+                    fClose={() => setPushMessageOpen(false)}
+                    fOnSubmit={(message, title, priority) =>
+                        messagesStore.sendMessage(app.id, message, title, priority)
+                    }
                 />
             )}
         </DefaultPage>
