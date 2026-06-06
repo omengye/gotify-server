@@ -113,6 +113,9 @@ _build_within_docker:
 build-js:
 	(cd ui && yarn build)
 
+build-version:
+	go build -ldflags="-X main.Version=2.5.0 -X main.Commit=$(git rev-parse HEAD) -X main.BuildDate=$(date -u +'%Y-%m-%dT%H:%M:%SZ') -X main.Mode=prod" -o gotify-app app.go
+
 build-linux-amd64:
 	${DOCKER_RUN} ${DOCKER_BUILD_IMAGE}:$(GO_VERSION)-linux-amd64 make _build_within_docker OUTPUT=${BUILD_DIR}/gotify-linux-amd64
 
